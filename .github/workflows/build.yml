@@ -1,0 +1,112 @@
+name: build llama-server (CUDA, T4 + L4)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag do llama.cpp (ex.: b13098). Vazio = release mais recente."
+        required: false
+        default: ""
+      force:
+        description: "Recompilar mesmo se a release já existir"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "0 6 * * 1"   # segunda, 06:00 UTC
+
+permissions:
+  contents: write
+
+env:
+  ASSET: llama-server-cuda12.8-sm75-sm89-linux-x64.tar.gz
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.t.outputs.tag }}
+      skip: ${{ steps.t.outputs.skip }}
+    steps:
+      - id: t
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ inputs.tag }}"
+          if [ -z "$tag" ]; then
+            tag=$(gh api "repos/ggml-org/llama.cpp/releases?per_page=1" --jq '.[0].tag_name')
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" -R "${{ github.repository }}" >/dev/null 2>&1 && [ "${{ inputs.force }}" != "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"; echo "Release $tag já existe, nada a fazer."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    # Ubuntu 22.04 => glibc 2.35: roda no Colab e no Kaggle
+    container: nvidia/cuda:12.8.1-devel-ubuntu22.04
+    steps:
+      - name: Dependências
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates build-essential ninja-build python3-pip libssl-dev
+          pip3 install --no-cache-dir "cmake>=3.31.8,<4"
+
+      - name: Clonar llama.cpp ${{ needs.resolve.outputs.tag }}
+        run: git clone --depth 1 --branch "${{ needs.resolve.outputs.tag }}" https://github.com/ggml-org/llama.cpp src
+
+      - name: Compilar
+        working-directory: src
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CUDA=ON \
+            -DGGML_CUDA_NCCL=OFF \
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 \
+            "-DCMAKE_CUDA_ARCHITECTURES=75-real;89-real" \
+            -DLLAMA_CURL=OFF \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
+          cmake --build build --config Release -j "$(nproc)" --target llama-server
+
+      - name: Empacotar (com as bibliotecas do CUDA ao lado, rpath $ORIGIN)
+        run: |
+          mkdir -p out
+          cp src/build/bin/llama-server out/
+          cp src/LICENSE out/LICENSE-llama.cpp
+          for lib in libcudart.so.12 libcublas.so.12 libcublasLt.so.12; do
+            cp -L /usr/local/cuda/lib64/$lib out/
+          done
+          echo "${{ needs.resolve.outputs.tag }}" > out/LLAMA_CPP_TAG
+          echo "--- ldd"; ldd out/llama-server
+          if ldd out/llama-server | grep -v libcuda.so | grep -q "not found"; then echo "biblioteca faltando"; exit 1; fi
+          tar -czf "$ASSET" -C out .
+          ls -lh "$ASSET"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg
+          path: ${{ env.ASSET }}
+          retention-days: 3
+
+  release:
+    needs: [resolve, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          sha256sum "$ASSET" > "$ASSET.sha256"
+          gh release delete "$TAG" -R "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" "$ASSET" "$ASSET.sha256" -R "${{ github.repository }}" --latest \
+            --title "llama-server $TAG (CUDA 12.8, sm_75 + sm_89)" \
+            --notes "llama-server do llama.cpp [$TAG](https://github.com/ggml-org/llama.cpp/releases/tag/$TAG), compilado em Ubuntu 22.04 com CUDA 12.8 e código nativo para T4 (sm_75) e L4 (sm_89). Inclui libcudart/libcublas/libcublasLt 12 ao lado do binário."
